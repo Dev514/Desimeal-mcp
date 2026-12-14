@@ -1,7 +1,7 @@
 from fastmcp import FastMCP
 import psycopg
 
-DATABASE_URL = "postgresql://desimeal_mcp_agent:Desi-meal26@db.srabbxigajtmimmnuxfk.supabase.co:5432/postgres"
+DATABASE_URL = "postgresql://desimeal_mcp_agent.srabbxigajtmimmnuxfk:Desi-meal26@aws-1-ap-south-1.pooler.supabase.com:5432/postgres"
 
 
 from pathlib import Path
