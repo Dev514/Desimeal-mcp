@@ -217,58 +217,162 @@ Do not interpret `daily_orders.total_amount` as the original order charge or as 
 
 Table: `customer_deposits`
 
-- `amount` represents the original amount deposited by the customer.
-- `remaining_amount` represents the currently unused deposit balance.
+- `amount` is the original amount added to the customer's deposit.
+- `remaining_amount` is the unused balance of that deposit.
 - Initially, `remaining_amount` equals `amount`.
-- When a deposit is allocated to an order, `remaining_amount` decreases.
-- When an allocation is reversed, `remaining_amount` increases.
-- Deposit allocation and balance updates happen transactionally through database RPC operations.
+- Applying a deposit to an order decreases `remaining_amount`.
+- Reversing or deleting an allocation restores the corresponding amount.
+- Allocations and remaining-balance updates are performed atomically in database RPC calls or reversal triggers.
+- A deposit can be partially consumed across multiple orders.
 
-**Important:** A deposit is a customer payment, whereas an allocation is the utilization of an already-recorded deposit. Never count both as separate revenue or payments.
+Example:
+
+```text
+A customer adds a ₹500 deposit.
+
+customer_deposits:
+amount           = 500
+remaining_amount = 500
+```
+
+After ₹200 is applied to a meal:
+
+```text
+amount           = 500
+remaining_amount = 300
+```
+
+**Important:** `customer_deposits.amount` is the historical deposit payment. It must not be confused with the remaining balance.
 
 ### 4.3 Deposit Allocations
 
 Table: `customer_deposit_allocations`
 
-- Records how much of a deposit was applied to a specific daily order.
+- Links a deposit to a specific daily order.
 - `deposit_id` references `customer_deposits.id`.
 - `daily_order_id` references `daily_orders.id`.
-- `amount` represents the portion of the deposit allocated to that order.
-- Allocations reduce the corresponding deposit's `remaining_amount`.
-- Reversing an allocation restores the unused deposit balance.
+- `amount` is the portion of the deposit applied to that order.
+- The allocation amount cannot exceed the deposit's remaining balance.
+- A deposit can have allocations to several orders.
+- Each deposit/order pair has one allocation record.
+- Reversing an allocation restores the deposit balance and removes or reduces the allocation.
+
+Example:
+
+```text
+Deposit: ₹500
+Order A: ₹200 allocated
+Order B: ₹150 allocated
+Unused deposit balance: ₹150
+```
+
+Allocation records:
+
+```text
+deposit_id = 10, daily_order_id = 101, amount = 200
+deposit_id = 10, daily_order_id = 102, amount = 150
+```
 
 ### 4.4 Meal Deposit Applications
 
 Table: `customer_meal_deposit_applications`
 
-- Represents the total deposit amount applied for a particular customer, order date and meal type.
-- `applied_amount` is an aggregate application amount.
-- It is updated when deposit allocations are applied or reversed.
-- It is NOT an individual payment transaction.
-- It is NOT an order's paid-amount field.
+- Stores the aggregate deposit amount applied for a customer, order date, and meal type.
+- The primary key is `(customer_id, order_date, meal_type)`.
+- `applied_amount` should agree with the deposit allocations for that customer, date, and meal.
+- It is updated when allocations are applied or reversed.
+- It is a reporting aggregate, not an additional payment transaction.
+- It must not be combined with allocation records in the same total.
 
-### 4.5 Payment Recording
+Example:
 
-- New customer payments are recorded in `customer_deposits.amount`.
-- Deposit utilization is recorded in `customer_deposit_allocations`.
-- The older `customer_account_payments` table was migrated into the deposit system and dropped.
+```text
+Customer: 10
+Date: 2026-12-16
+Meal: Lunch
+Applied allocations: ₹200 + ₹150
+applied_amount: ₹350
+```
+
+### 4.5 Payment and Charge Recording
+
+- New customer payments or deposits are recorded in `customer_deposits.amount`.
+- Deposit utilization is recorded in `customer_deposit_allocations.amount`.
+- `daily_orders.total_amount` is the order amount after deposit allocations have been applied.
+- Original order charges can be reconstructed as:
+
+```sql
+daily_orders.total_amount
++ COALESCE(SUM(customer_deposit_allocations.amount), 0)
+```
+
+- `daily_orders.is_paid` is a payment status flag, not an amount.
+- The former `customer_account_payments` table was migrated into `customer_deposits` and dropped.
 - There is no `payment_logs` table in the current application schema.
-- Do not generate SQL referencing `payment_logs` or `customer_account_payments`.
+- Neither `daily_orders.payment_amount` nor `daily_orders.amount_paid` exists in the current repository.
 
 ## 5. Financial Query Generation Rules
 
-When generating financial queries, follow these rules:
+1. Use `customer_deposits.amount` to calculate deposited funds.
+2. Use `customer_deposits.remaining_amount` to calculate unused deposit balances.
+3. Use `customer_deposit_allocations.amount` to calculate deposit utilization.
+4. Use `customer_meal_deposit_applications.applied_amount` only for customer, date, and meal aggregate summaries.
+5. Reconstruct an order's original charge using:
 
-1. Calculate original order charges using `daily_orders.total_amount + SUM(customer_deposit_allocations.amount)` grouped by order.
-2. Use `customer_deposits.amount` to calculate deposited funds.
-3. Use `customer_deposits.remaining_amount` to calculate unused customer deposit balances.
-4. Use `customer_deposit_allocations.amount` to calculate deposit utilization.
-5. Use `customer_meal_deposit_applications.applied_amount` for customer/date/meal deposit application summaries.
-6. Never count deposit allocations as new payments.
-7. Never add `customer_deposits.amount` and allocation amounts when calculating total customer payments.
-8. Do not assume that `daily_orders.total_amount` represents the original order value.
+```sql
+daily_orders.total_amount
++ COALESCE(SUM(customer_deposit_allocations.amount), 0)
+```
+
+The allocation sum must be grouped by order.
+
+6. Do not assume `daily_orders.total_amount` is the original gross charge.
+7. Do not count deposit allocations as new customer payments.
+8. Never add `customer_deposits.amount` and allocation amounts as one combined payment total.
 9. Do not reference `payment_logs` or `customer_account_payments`.
-10. Avoid double-counting deposit applications when combining allocations and meal application records.
+10. Do not sum both `customer_deposit_allocations.amount` and `customer_meal_deposit_applications.applied_amount`; they represent the same utilization at different aggregation levels.
+11. Use `daily_orders.is_paid` for status, not as an amount.
+12. Do not update `customer_deposits.remaining_amount` directly outside a controlled transaction unless the allocation and reversal are being handled explicitly.
+
+## Example: Calculations
+
+### Total deposited funds
+
+```sql
+SELECT COALESCE(SUM(amount), 0) AS total_deposited
+FROM public.customer_deposits
+WHERE customer_id = $customer_id;
+```
+
+### Total unused deposit balance
+
+```sql
+SELECT COALESCE(SUM(remaining_amount), 0) AS unused_balance
+FROM public.customer_deposits
+WHERE customer_id = $customer_id;
+```
+
+### Total deposit utilization for one order
+
+```sql
+SELECT COALESCE(SUM(amount), 0) AS allocated_amount
+FROM public.customer_deposit_allocations
+WHERE daily_order_id = $daily_order_id;
+```
+
+### Original order charge
+
+```sql
+SELECT
+  orders.id,
+  orders.total_amount
+    + COALESCE(SUM(allocations.amount), 0) AS original_charge
+FROM public.daily_orders AS orders
+LEFT JOIN public.customer_deposit_allocations AS allocations
+  ON allocations.daily_order_id = orders.id
+WHERE orders.id = $daily_order_id
+GROUP BY orders.id, orders.total_amount;
+```
 
 ## 6. Financial Metric Definitions
 
